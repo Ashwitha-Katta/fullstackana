@@ -1,5 +1,5 @@
 import express from 'express';
-import { pool } from '../server.js';
+import { getDb } from '../db/init.js';
 
 const router = express.Router();
 
@@ -12,14 +12,20 @@ router.post('/', async (req, res) => {
   }
 
   try {
-    const result = await pool.query(
+    const db = getDb();
+    const now = timestamp || new Date().toISOString();
+    
+    db.run(
       `INSERT INTO events (event_type, user_id, properties, timestamp)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, event_type, user_id, timestamp`,
-      [event_type, user_id, JSON.stringify(properties || {}), timestamp || new Date()]
+       VALUES (?, ?, ?, ?)`,
+      [event_type, user_id, JSON.stringify(properties || {}), now]
     );
     
-    res.status(201).json(result.rows[0]);
+    res.status(201).json({
+      event_type,
+      user_id,
+      timestamp: now
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -31,34 +37,48 @@ router.get('/', async (req, res) => {
   const { event_type, user_id, start_date, end_date, limit = 100, offset = 0 } = req.query;
 
   try {
+    const db = getDb();
     let query = 'SELECT * FROM events WHERE 1=1';
     const params = [];
 
     if (event_type) {
+      query += ' AND event_type = ?';
       params.push(event_type);
-      query += ` AND event_type = $${params.length}`;
     }
 
     if (user_id) {
+      query += ' AND user_id = ?';
       params.push(user_id);
-      query += ` AND user_id = $${params.length}`;
     }
 
     if (start_date) {
-      params.push(new Date(start_date));
-      query += ` AND timestamp >= $${params.length}`;
+      query += ' AND timestamp >= ?';
+      params.push(new Date(start_date).toISOString());
     }
 
     if (end_date) {
-      params.push(new Date(end_date));
-      query += ` AND timestamp <= $${params.length}`;
+      query += ' AND timestamp <= ?';
+      params.push(new Date(end_date).toISOString());
     }
 
-    query += ` ORDER BY timestamp DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    query += ` ORDER BY timestamp DESC LIMIT ? OFFSET ?`;
     params.push(parseInt(limit), parseInt(offset));
 
-    const result = await pool.query(query, params);
-    res.json(result.rows);
+    const stmt = db.prepare(query);
+    stmt.bind(params);
+    
+    const result = [];
+    while (stmt.step()) {
+      result.push(stmt.getAsObject());
+    }
+    stmt.free();
+    
+    const events = result.map(event => ({
+      ...event,
+      properties: JSON.parse(event.properties)
+    }));
+    
+    res.json(events);
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: err.message });
@@ -68,8 +88,12 @@ router.get('/', async (req, res) => {
 // Get event count
 router.get('/count', async (req, res) => {
   try {
-    const result = await pool.query('SELECT COUNT(*) as count FROM events');
-    res.json(result.rows[0]);
+    const db = getDb();
+    const stmt = db.prepare('SELECT COUNT(*) as count FROM events');
+    stmt.step();
+    const result = stmt.getAsObject();
+    stmt.free();
+    res.json(result);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
